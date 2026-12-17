@@ -114,7 +114,9 @@ def test_complete_maps_timeout(monkeypatch) -> None:
     )
 
     def _timeout(*args, **kwargs):
-        raise openai.APITimeoutError("request timed out")
+        raise openai.APITimeoutError(
+            httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+        )
 
     monkeypatch.setattr(client._client.chat.completions, "create", _timeout)
     with pytest.raises(LLMTimeoutError):
