@@ -391,7 +391,7 @@ class ReviewFlowMixin(App):
         folder = config_dir()
         try:
             if os.name == "nt":
-                os.startfile(folder)
+                os.startfile(folder)  # type: ignore[attr-defined]
             elif sys.platform == "darwin":
                 subprocess.Popen(["open", str(folder)])
             else:
