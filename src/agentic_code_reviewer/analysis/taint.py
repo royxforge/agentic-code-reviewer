@@ -447,9 +447,9 @@ def _scan_statement(
     else:
         # Remaining simple statements (Raise/Assert/Delete/...) may contain
         # expressions: scan their calls too.
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, ast.expr):
-                results += _scan_expr_calls(path, child, flow, summaries)
+        for descendant in ast.iter_child_nodes(node):
+            if isinstance(descendant, ast.expr):
+                results += _scan_expr_calls(path, descendant, flow, summaries)
     return results
 
 

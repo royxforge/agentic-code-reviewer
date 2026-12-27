@@ -9,7 +9,6 @@ import json
 import httpx
 
 from agentic_code_reviewer.agents.dead_code import DeadCodeChecker
-from agentic_code_reviewer.agents.verifier import VerifierAgent
 from agentic_code_reviewer.analysis.aggregation import (
     cross_check_llm_selection,
     stabilize_severities,

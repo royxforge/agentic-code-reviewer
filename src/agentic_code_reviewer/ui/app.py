@@ -21,6 +21,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any, cast
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -391,7 +392,7 @@ class ReviewFlowMixin(App):
         folder = config_dir()
         try:
             if os.name == "nt":
-                os.startfile(folder)  # type: ignore[attr-defined]
+                cast(Any, os).startfile(folder)
             elif sys.platform == "darwin":
                 subprocess.Popen(["open", str(folder)])
             else:

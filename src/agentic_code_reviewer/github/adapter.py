@@ -33,7 +33,20 @@ _CODE_EXTENSIONS = {
     ".sh", ".yaml", ".yml", ".sql", ".tf",
 }
 
-_SKIP_DIRS = {".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache", "dist", "build"}
+_SKIP_DIRS = {
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+}
 _MAX_LOCAL_ENTRIES = 20_000
 
 

@@ -11,7 +11,6 @@ from __future__ import annotations
 from agentic_code_reviewer.models.findings import (
     EvidenceStatus,
     ReviewFinding,
-    VerificationStatus,
     verification_from_evidence,
 )
 

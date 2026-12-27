@@ -6,6 +6,8 @@ the retrieval layer falls back to the local embedder in that case.
 
 from __future__ import annotations
 
+import inspect
+import logging
 from typing import Any, cast
 
 from agentic_code_reviewer.config.settings import Settings
@@ -16,6 +18,8 @@ from agentic_code_reviewer.errors import (
     LLMTimeoutError,
 )
 from agentic_code_reviewer.llm.client import BaseLLMClient, LLMResponse, LLMUsage
+
+log = logging.getLogger(__name__)
 
 
 class AnthropicClient(BaseLLMClient):
@@ -62,14 +66,21 @@ class AnthropicClient(BaseLLMClient):
                 ]
             else:
                 system_arg = system
-            resp = self._client.messages.create(
-                model=self.model,
-                system=system_arg,
-                messages=cast(Any, [{"role": "user", "content": user_parts}]),
-                max_tokens=max_tokens,
-                temperature=temperature,
-                timeout=timeout,
-            )
+            create_message = self._client.messages.create
+            request_args: dict[str, Any] = {
+                "model": self.model,
+                "system": system_arg,
+                "messages": [{"role": "user", "content": user_parts}],
+                "max_tokens": max_tokens,
+                "timeout": timeout,
+            }
+            if "temperature" in inspect.signature(create_message).parameters:
+                request_args["temperature"] = temperature
+            elif temperature != 1.0:
+                log.warning(
+                    "Installed Anthropic SDK does not support temperature; using provider default"
+                )
+            resp = cast(Any, create_message)(**request_args)
         except anthropic.RateLimitError as exc:
             raise LLMRateLimitError("Anthropic rate limit", detail=str(exc)) from exc
         except anthropic.APITimeoutError as exc:
