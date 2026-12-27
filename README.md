@@ -16,7 +16,7 @@
 
 > **A code reviewer that never lets the model grade its own work: every finding is re-checked against the real diff, the changed lines and the surrounding symbols before it ships.** 23 evidence-backed categories, layered deterministic verification (regex, AST, symbol, taint), six providers, and a full-screen Textual dashboard, all behind one `acr` command with no `.env` file.
 >
-> **Result:** **462 tests pass fully offline** in about two minutes, with ruff and mypy clean across 101 source files — provider calls are transport-mocked, so CI proves the pipeline without spending a token.
+> **Result:** **The full test suite passes fully offline**; provider calls are transport-mocked, so CI proves the pipeline without spending a token.
 >
 > **Try it on CPU, no key:** `LOG_LEVEL=WARNING LLM_PROVIDER=mock acr review-local .` (drop `LOG_LEVEL` to see the structured run log)
 
@@ -48,6 +48,7 @@
 - [Troubleshooting](#troubleshooting)
 - [Limitations](#limitations)
 - [Related Work](#related-work)
+- [Reliability and Security](#reliability-and-security)
 - [Citation](#citation)
 - [License](#license)
 
@@ -86,7 +87,7 @@ The core requirement is not "generate findings." It is "generate findings that h
 
 ## Key Results
 
-> **462 tests passing, ruff clean, mypy clean across 100 source files, and a fully offline test suite - provider calls are transport-mocked and workflow/UI tests run against deterministic mock clients.**
+> **The full offline test suite passes; provider calls are transport-mocked and workflow/UI tests run against deterministic mock clients.**
 
 | Signal | Value |
 |---|---|
@@ -95,7 +96,7 @@ The core requirement is not "generate findings." It is "generate findings that h
 | LLM providers | 6 (OpenAI, Anthropic, Gemini, OpenAI-compatible, Ollama, mock) |
 | Output formats | Markdown, JSON, SARIF 2.1.0 |
 | Benchmark systems | single-pass, context, rag, agentic |
-| Test suite | 462 passing, fully offline |
+| Test suite | Full suite, fully offline |
 | Runtime execution of reviewed code | never |
 
 An honest benchmark: metrics are empty until experiments actually run - nothing is fabricated. Run `acr benchmark` (keyless with the mock provider) to reproduce the full harness yourself.
@@ -529,7 +530,7 @@ python scripts/fetch_swebench.py --output benchmarks/datasets/swebench_review.js
 ```bash
 pip install -e ".[dev]"           # or ".[all]" for providers + dev tools
 
-pytest                            # 462 tests: unit + integration + failure-path
+pytest                            # unit + integration + failure-path coverage
 ruff check src/ tests/            # lint
 mypy src/agentic_code_reviewer            # type checking
 ```
@@ -600,6 +601,11 @@ All settings are read from environment variables and map to `Settings` fields in
 - [Unsupervised Confidence Estimation](https://github.com/royxforge/unsupervised-confidence-estimation) - Confidence calibration without ground truth; the evidence-status and severity model here is the review-time analogue of that project's label-free confidence signal.
 
 ---
+
+## Reliability and Security
+
+- Verifier failures and skipped checks are represented as `lenient`, rather than being treated as successful verification or silently deleting candidate findings.
+- Cross-checking honors valid LLM down-selection, retains candidates when the selection is unusable, and validates severity values before aggregation.
 
 ## Citation
 

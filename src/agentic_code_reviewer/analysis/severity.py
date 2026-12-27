@@ -54,9 +54,10 @@ def severity_factors_from_finding(finding) -> dict[str, float] | None:
         "blast_radius": getattr(finding, "blast_radius", None),
         "exploitability": getattr(finding, "exploitability", None),
     }
-    # Treat the defaults (0.5) as "not provided" unless at least one is extreme
-    #  -  agents that omit the factors all read 0.5 and would skew every finding.
-    extremes = [v for v in factors.values() if v is not None and (v <= 0.15 or v >= 0.85)]
-    if not extremes:
+    # Treat all-default (0.5) factors as "not provided" - agents that omit the
+    # factors all read 0.5 and would otherwise skew every finding. Any factor
+    # deliberately moved off the neutral default participates in the model
+    # (moderate values like 0.2..0.8 are valid signal, not only extremes).
+    if not any(v is not None and abs(v - 0.5) > 1e-9 for v in factors.values()):
         return None
     return {k: float(v) for k, v in factors.items() if v is not None}

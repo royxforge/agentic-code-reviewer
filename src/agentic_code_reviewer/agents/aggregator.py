@@ -34,7 +34,7 @@ class AggregatorAgent(BaseAgent):
         filtered = filter_findings(
             clustered,
             self.settings.min_finding_confidence,
-            strictness=self.settings.verification_strictness,
+            strictness=self._effective_strictness(state),
         )
         ranked = rank_findings(stabilize_severities(filtered))
 
@@ -90,6 +90,21 @@ class AggregatorAgent(BaseAgent):
             confidence_threshold=self.settings.min_finding_confidence,
         )
         return self._run(review, usage, cost, calls)
+
+    def _effective_strictness(self, state: ReviewState) -> str:
+        """Verification-gated strictness, degrading when verification did not run.
+
+        If the verifier stage was skipped (disabled) or failed, findings still
+        carry their neutral ``insufficient_evidence`` status; applying the
+        configured balanced/strict gate would silently drop every finding.
+        Fall back to ``lenient`` (still drops ``rejected`` and low-confidence
+        findings) so the review degrades instead of turning empty.
+        """
+        strictness = self.settings.verification_strictness
+        status = state.stage_status.get("verifier", "")
+        if status == "skipped" or status.startswith("failed"):
+            return "lenient"
+        return strictness
 
     @staticmethod
     def _verification_summary(state: ReviewState) -> str:

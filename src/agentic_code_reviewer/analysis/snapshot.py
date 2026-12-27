@@ -23,6 +23,7 @@ review  -  callers use the accessor methods which return empty collections.
 from __future__ import annotations
 
 import ast
+import textwrap
 import threading
 from dataclasses import dataclass, field
 
@@ -152,16 +153,31 @@ class RepositorySnapshot:
             self._record_route(path, node)
             for sub in list(getattr(node, "body", [])):
                 self._record_module_statement(path, sub, imports)
-            for sub in ast.walk(node):
-                self._record_call_refs(path, sub)
+            # Body statements already indexed their own subtrees; only the
+            # function header (decorators, defaults, annotations) remains.
+            for decorator in node.decorator_list:
+                for sub in ast.walk(decorator):
+                    self._record_call_refs(path, sub)
+            for default in [*node.args.defaults, *node.args.kw_defaults]:
+                if default is not None:
+                    for sub in ast.walk(default):
+                        self._record_call_refs(path, sub)
+            for arg_node in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]:
+                if arg_node.annotation is not None:
+                    for sub in ast.walk(arg_node.annotation):
+                        self._record_call_refs(path, sub)
+            if node.returns is not None:
+                for sub in ast.walk(node.returns):
+                    self._record_call_refs(path, sub)
         elif isinstance(node, ast.ClassDef):
             self._defs.setdefault(node.name, []).append(
                 SymbolDef(name=node.name, kind="class", file_path=path, line=node.lineno)
             )
             for sub in list(getattr(node, "body", [])):
                 self._record_module_statement(path, sub, imports)
-            for sub in ast.walk(node):
-                self._record_call_refs(path, sub)
+            for base in [*node.bases, *[kw.value for kw in node.keywords], *node.decorator_list]:
+                for sub in ast.walk(base):
+                    self._record_call_refs(path, sub)
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
@@ -169,11 +185,10 @@ class RepositorySnapshot:
                     self._defs.setdefault(target.id, []).append(
                         SymbolDef(name=target.id, kind="var", file_path=path, line=node.lineno)
                     )
-            self._record_call_refs(path, node)
+            # ast.walk includes the node itself - do not index it twice.
             for sub in ast.walk(node):
                 self._record_call_refs(path, sub)
         else:
-            self._record_call_refs(path, node)
             for sub in ast.walk(node):
                 self._record_call_refs(path, sub)
 
@@ -245,9 +260,12 @@ class RepositorySnapshot:
                 self._refs.setdefault(func.attr, []).append(
                     SymbolRef(name=func.attr, kind="call", file_path=path, line=node.lineno)
                 )
-                if isinstance(func.value, ast.Name):
-                    self._refs.setdefault(func.value.id, []).append(
-                        SymbolRef(name=func.value.id, kind="attribute", file_path=path, line=node.lineno)
+                base: ast.AST = func.value
+                while isinstance(base, ast.Attribute):
+                    base = base.value
+                if isinstance(base, ast.Name):
+                    self._refs.setdefault(base.id, []).append(
+                        SymbolRef(name=base.id, kind="attribute", file_path=path, line=node.lineno)
                     )
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             self._refs.setdefault(node.id, []).append(
@@ -361,7 +379,7 @@ class RepositorySnapshot:
             text = lines[line_no - 1].strip()
             if text.startswith(("import ", "from ")):
                 try:
-                    module = ast.parse(text)
+                    module = ast.parse(textwrap.dedent(text))
                 except SyntaxError:
                     continue
                 for node in ast.walk(module):

@@ -8,8 +8,9 @@ can be traced to the sink argument through assignments, calls, containers and
 string interpolation.
 
 The verifier treats taint hits as *confirmed* evidence (layer ``taint``) but
-only when the flow is real: a sanitizer on the path clears the taint, and
-parameterised SQL execution (separate params) is treated as mitigated.
+only when the flow is real: a sanitizer appropriate for the sink clears the
+taint, and parameterised SQL execution (separate params with a static query
+string) is treated as mitigated.
 """
 
 from __future__ import annotations
@@ -82,11 +83,25 @@ BARE_SINKS: dict[str, set[str]] = {
     "http": {"redirect"},
 }
 
-SANITIZERS = {
-    "strip", "replace", "lower", "upper", "escape", "quote", "quote_plus",
-    "urlencode", "html.escape", "clean", "int", "float", "json.dumps",
-    "uuid", "getattr",
+# Kind-aware sanitizers: a sanitizer only clears taint for the sink kind(s) it
+# actually neutralises. ``str.strip``/``str.replace`` are NOT shell/SQL/fs
+# sanitizers, and HTML-escaping does not make a value safe for SQL or a shell.
+SANITIZERS: dict[str, set[str]] = {
+    "int": {"sql", "shell", "fs"},
+    "float": {"sql", "shell", "fs"},
+    "bool": {"sql", "shell"},
+    "shlex.quote": {"shell"},
+    "html.escape": {"html"},
+    "markupsafe.escape": {"html"},
+    "os.path.basename": {"fs"},
+    "secure_filename": {"fs"},
+    "werkzeug.utils.secure_filename": {"fs"},
+    "urllib.parse.quote": {"http"},
+    "urllib.parse.quote_plus": {"http"},
+    "urllib.parse.urlencode": {"http"},
 }
+
+_ALL_KINDS = {"sql", "shell", "fs", "http", "deserialize", "log", "html"}
 
 _SAFE_SQL_ARGS = True  # execute(sql, params) with a separate args tuple is mitigated
 
@@ -105,6 +120,54 @@ class _Summary:
     # param index -> sink kinds reachable from that parameter
     sink_kinds: dict[int, set[str]] = field(default_factory=dict)
     returns_param: list[bool] = field(default_factory=list)
+    param_names: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _Flow:
+    """Taint state for a lexical scope."""
+
+    tainted: set[str] = field(default_factory=set)
+    sensitive: set[str] = field(default_factory=set)
+    # variable name -> sink kinds for which the value has been neutralised
+    safe_for: dict[str, set[str]] = field(default_factory=dict)
+
+    def copy(self) -> _Flow:
+        return _Flow(
+            tainted=set(self.tainted),
+            sensitive=set(self.sensitive),
+            safe_for={k: set(v) for k, v in self.safe_for.items()},
+        )
+
+    def clear_name(self, name: str) -> None:
+        self.tainted.discard(name)
+        self.sensitive.discard(name)
+        self.safe_for.pop(name, None)
+
+    @staticmethod
+    def merge(*flows: _Flow) -> _Flow:
+        merged = _Flow()
+        for flow in flows:
+            merged.tainted |= flow.tainted
+            merged.sensitive |= flow.sensitive
+        # A name is only considered sanitised for a kind when every incoming
+        # path agrees it is sanitised for that kind.
+        names = {n for f in flows for n in f.safe_for}
+        for name in names:
+            per_flow = [f.safe_for.get(name, set()) for f in flows]
+            if not per_flow:
+                continue
+            common = set(per_flow[0])
+            for kinds in per_flow[1:]:
+                common &= kinds
+            if common:
+                merged.safe_for[name] = common
+        return merged
+
+    def replace(self, other: _Flow) -> None:
+        self.tainted = other.tainted
+        self.sensitive = other.sensitive
+        self.safe_for = other.safe_for
 
 
 def build_cross_file_summaries(module_asts: dict[str, ast.Module]) -> dict[str, _Summary]:
@@ -164,11 +227,14 @@ def _scan(
         for name, summary in cross_file_summaries.items():
             summaries.setdefault(name, summary)
     results: list[TaintResult] = []
+    flow = _Flow()
     for node in module.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             results += _scan_function(path, source_lines, node, funcs, summaries)
         else:
-            results += _scan_statement(path, source_lines, node, funcs, summaries, set(), set())
+            results += _scan_statement(
+                path, source_lines, node, funcs, summaries, flow, None, None
+            )
     return results
 
 
@@ -178,18 +244,33 @@ def _scan_function(
     func: ast.FunctionDef | ast.AsyncFunctionDef,
     funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
     summaries: dict[str, _Summary],
+    inherited: _Flow | None = None,
+    return_exprs: list[ast.expr] | None = None,
 ) -> list[TaintResult]:
-    param_names = [a.arg for a in func.args.args]
+    param_names = _positional_params(func)
     is_handler = _is_route_handler(func)
-    tainted: set[str] = set()
-    sensitive: set[str] = set()
+    flow = inherited.copy() if inherited is not None else _Flow()
+    all_params = _all_params(func)
+    for p in all_params:
+        flow.clear_name(p)
     for p in param_names:
         if p in SOURCE_PARAM_NAMES or is_handler:
-            tainted.add(p)
+            flow.tainted.add(p)
         if p.lower() in SENSITIVE_SOURCES:
-            tainted.add(p)
-            sensitive.add(p)
-    return _scan_body(path, source_lines, func.body, funcs, summaries, tainted, sensitive, func)
+            flow.tainted.add(p)
+            flow.sensitive.add(p)
+    for p in all_params:
+        if p not in param_names:
+            # *args / **kwargs / keyword-only parameters: treat source-like
+            # names the same way; harmless for other names.
+            if p in SOURCE_PARAM_NAMES:
+                flow.tainted.add(p)
+            if p.lower() in SENSITIVE_SOURCES:
+                flow.tainted.add(p)
+                flow.sensitive.add(p)
+    return _scan_body(
+        path, source_lines, func.body, funcs, summaries, flow, func, return_exprs
+    )
 
 
 def _scan_body(
@@ -198,13 +279,15 @@ def _scan_body(
     body: list[ast.stmt],
     funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
     summaries: dict[str, _Summary],
-    tainted: set[str],
-    sensitive: set[str],
+    flow: _Flow,
     scope_func: ast.AST | None,
+    return_exprs: list[ast.expr] | None = None,
 ) -> list[TaintResult]:
     results: list[TaintResult] = []
     for stmt in body:
-        results += _scan_statement(path, source_lines, stmt, funcs, summaries, tainted, sensitive, scope_func)
+        results += _scan_statement(
+            path, source_lines, stmt, funcs, summaries, flow, scope_func, return_exprs
+        )
     return results
 
 
@@ -214,230 +297,467 @@ def _scan_statement(
     node: ast.stmt | ast.AST,
     funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
     summaries: dict[str, _Summary],
-    tainted: set[str],
-    sensitive: set[str],
-    scope_func: ast.AST | None = None,
+    flow: _Flow,
+    scope_func: ast.AST | None,
+    return_exprs: list[ast.expr] | None,
 ) -> list[TaintResult]:
     results: list[TaintResult] = []
-    if isinstance(node, (ast.Assign, ast.AnnAssign)):
-        value = node.value
-        if _expr_tainted(value, tainted, sensitive):
-            for target in _assign_targets(node):
-                tainted.add(target)
-                # ``password = request.get("pw")`` keeps the sensitive marker
-                # on the assigned name so log/exception sinks can flag it.
-                if target.lower() in SENSITIVE_SOURCES:
-                    sensitive.add(target)
-        elif isinstance(value, ast.Call):
-            name = _call_name(value)
-            if name and name in summaries:
-                summary = summaries[name]
-                results += _summary_sink_hits(path, value, tainted, sensitive, summaries)
-                if _args_tainted(value.args, tainted, sensitive) and any(summary.returns_param):
-                    for target in _assign_targets(node):
-                        tainted.add(target)
-    elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-        # bare call statement: ``db.execute(name)``
-        results += _check_sink(path, node.value, tainted, sensitive)
-        results += _summary_sink_hits(path, node.value, tainted, sensitive, summaries)
-    elif isinstance(node, ast.Call):
-        results += _check_sink(path, node, tainted, sensitive)
-        results += _summary_sink_hits(path, node, tainted, sensitive, summaries)
+    if isinstance(node, ast.Assign):
+        results += _scan_expr_calls(path, node.value, flow, summaries)
+        targets = list(node.targets)
+        results += _apply_assignment(path, targets, node.value, flow, summaries)
+    elif isinstance(node, ast.AnnAssign):
+        if node.value is not None:
+            results += _scan_expr_calls(path, node.value, flow, summaries)
+            results += _apply_assignment(path, [node.target], node.value, flow, summaries)
+    elif isinstance(node, ast.AugAssign):
+        results += _scan_expr_calls(path, node.value, flow, summaries)
+        if isinstance(node.target, ast.Name):
+            target = node.target.id
+            if _expr_tainted(node.value, flow) or target in flow.tainted:
+                flow.tainted.add(target)
+                flow.safe_for.pop(target, None)
+            if _expr_sensitive(node.value, flow):
+                flow.sensitive.add(target)
+        elif isinstance(node.target, ast.Subscript):
+            base = _dotted(node.target.value)
+            if base and (_expr_tainted(node.value, flow) or base in flow.tainted):
+                flow.tainted.add(base)
+    elif isinstance(node, ast.Expr):
+        results += _scan_expr_calls(path, node.value, flow, summaries)
     elif isinstance(node, (ast.If, ast.While)):
-        for child in node.body + getattr(node, "orelse", []):
-            results += _scan_statement(path, source_lines, child, funcs, summaries, tainted, sensitive, scope_func)
+        results += _scan_expr_calls(path, node.test, flow, summaries)
+        body_flow = flow.copy()
+        results += _scan_body(
+            path, source_lines, node.body, funcs, summaries, body_flow, scope_func, return_exprs
+        )
+        else_flow = flow.copy()
+        results += _scan_body(
+            path,
+            source_lines,
+            getattr(node, "orelse", []),
+            funcs,
+            summaries,
+            else_flow,
+            scope_func,
+            return_exprs,
+        )
+        flow.replace(_Flow.merge(body_flow, else_flow))
     elif isinstance(node, (ast.For, ast.AsyncFor)):
-        for child in node.body + node.orelse:
-            results += _scan_statement(path, source_lines, child, funcs, summaries, tainted, sensitive, scope_func)
+        results += _scan_expr_calls(path, node.iter, flow, summaries)
+        body_flow = flow.copy()
+        if _expr_tainted(node.iter, flow):
+            for name in _assign_target_names(node.target):
+                body_flow.tainted.add(name)
+                body_flow.safe_for.pop(name, None)
+                if name.lower() in SENSITIVE_SOURCES:
+                    body_flow.sensitive.add(name)
+        results += _scan_body(
+            path, source_lines, node.body, funcs, summaries, body_flow, scope_func, return_exprs
+        )
+        else_flow = flow.copy()
+        results += _scan_body(
+            path, source_lines, node.orelse, funcs, summaries, else_flow, scope_func, return_exprs
+        )
+        # The loop may execute zero times: join the incoming state as well.
+        flow.replace(_Flow.merge(flow, body_flow, else_flow))
     elif isinstance(node, (ast.With, ast.AsyncWith)):
-        ctx = node.items[0].context_expr if node.items else None
-        if isinstance(ctx, ast.Call):
-            results += _check_sink(path, ctx, tainted, sensitive)
-        elif isinstance(ctx, ast.Tuple):
-            for elt in ctx.elts:
-                if isinstance(elt, ast.Call):
-                    results += _check_sink(path, elt, tainted, sensitive)
-        for child in node.body:
-            results += _scan_statement(path, source_lines, child, funcs, summaries, tainted, sensitive, scope_func)
+        for item in node.items:
+            results += _scan_expr_calls(path, item.context_expr, flow, summaries)
+            if item.optional_vars is not None and _expr_tainted(item.context_expr, flow):
+                for name in _assign_target_names(item.optional_vars):
+                    flow.tainted.add(name)
+                    flow.safe_for.pop(name, None)
+        results += _scan_body(
+            path, source_lines, node.body, funcs, summaries, flow, scope_func, return_exprs
+        )
     elif isinstance(node, ast.Try):
-        for child in node.body + node.orelse + node.finalbody:
-            results += _scan_statement(path, source_lines, child, funcs, summaries, tainted, sensitive, scope_func)
+        base_flow = flow.copy()
+        results += _scan_body(
+            path, source_lines, node.body, funcs, summaries, base_flow, scope_func, return_exprs
+        )
+        results += _scan_body(
+            path,
+            source_lines,
+            node.orelse,
+            funcs,
+            summaries,
+            base_flow,
+            scope_func,
+            return_exprs,
+        )
+        merged_flows = [base_flow]
         for handler in node.handlers:
-            for child in handler.body:
-                results += _scan_statement(path, source_lines, child, funcs, summaries, tainted, sensitive, scope_func)
+            handler_flow = flow.copy()
+            if handler.name and handler.name in flow.tainted:
+                handler_flow.tainted.add(handler.name)
+            results += _scan_body(
+                path,
+                source_lines,
+                handler.body,
+                funcs,
+                summaries,
+                handler_flow,
+                scope_func,
+                return_exprs,
+            )
+            merged_flows.append(handler_flow)
+        results += _scan_body(
+            path,
+            source_lines,
+            node.finalbody,
+            funcs,
+            summaries,
+            base_flow,
+            scope_func,
+            return_exprs,
+        )
+        flow.replace(_Flow.merge(*merged_flows))
+    elif isinstance(node, ast.Match):
+        results += _scan_expr_calls(path, node.subject, flow, summaries)
+        case_flows: list[_Flow] = [flow.copy()]
+        for case in node.cases:
+            case_flow = flow.copy()
+            results += _scan_body(
+                path,
+                source_lines,
+                case.body,
+                funcs,
+                summaries,
+                case_flow,
+                scope_func,
+                return_exprs,
+            )
+            case_flows.append(case_flow)
+        flow.replace(_Flow.merge(*case_flows))
     elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        # nested function: analyzed at module level; skip here
-        return results
+        # Nested function: analyse its body (with closure taint inherited) so
+        # sinks inside nested helpers are not silently ignored.
+        results += _scan_function(path, source_lines, node, funcs, summaries, inherited=flow)
+    elif isinstance(node, ast.ClassDef):
+        for child in node.body:
+            results += _scan_statement(
+                path, source_lines, child, funcs, summaries, flow, scope_func, return_exprs
+            )
     elif isinstance(node, ast.Return):
-        # A returned call is a potential sink (``return db.execute(x)``);
-        # cross-function flows additionally ride on the summaries.
-        if isinstance(node.value, ast.Call):
-            results += _check_sink(path, node.value, tainted, sensitive)
-            results += _summary_sink_hits(path, node.value, tainted, sensitive, summaries)
+        if node.value is not None:
+            if return_exprs is not None:
+                return_exprs.append(node.value)
+            results += _scan_expr_calls(path, node.value, flow, summaries)
+    else:
+        # Remaining simple statements (Raise/Assert/Delete/...) may contain
+        # expressions: scan their calls too.
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.expr):
+                results += _scan_expr_calls(path, child, flow, summaries)
+    return results
+
+
+def _apply_assignment(
+    path: str,
+    targets: list[ast.expr],
+    value: ast.expr | None,
+    flow: _Flow,
+    summaries: dict[str, _Summary],
+) -> list[TaintResult]:
+    """Update taint state after ``targets = value``."""
+    # Results for calls inside the RHS are reported by _scan_expr_calls; here
+    # we only propagate taint to the assigned names.
+    if value is None:
+        return []
+    tainted = _expr_tainted(value, flow)
+    sensitive_value = _expr_sensitive(value, flow)
+    safe_kinds: set[str] = set()
+    if tainted:
+        safe_kinds = {
+            kind for kind in _ALL_KINDS if not _expr_tainted(value, flow, sink_kind=kind)
+        }
+    names: list[str] = []
+    for target in targets:
+        if isinstance(target, ast.Attribute):
+            dotted = _dotted(target)
+            if dotted:
+                names.append(dotted)
+        elif isinstance(target, ast.Subscript):
+            base = _dotted(target.value)
+            if base:
+                names.append(base)
+        else:
+            names.extend(_assign_target_names(target))
+    for name in names:
+        if not tainted and not sensitive_value:
+            flow.clear_name(name)
+            continue
+        if tainted:
+            flow.tainted.add(name)
+            flow.safe_for.pop(name, None)
+            if safe_kinds:
+                flow.safe_for[name] = set(safe_kinds)
+        if sensitive_value or (name.lower() in SENSITIVE_SOURCES and tainted):
+            flow.sensitive.add(name)
+    return []
+
+
+def _scan_expr_calls(
+    path: str,
+    expr: ast.AST | None,
+    flow: _Flow,
+    summaries: dict[str, _Summary],
+) -> list[TaintResult]:
+    """Check every Call node within an expression (including nested calls)."""
+    if expr is None:
+        return []
+    results: list[TaintResult] = []
+    if isinstance(expr, ast.Call):
+        results += _check_sink(path, expr, flow)
+        results += _summary_sink_hits(path, expr, flow, summaries)
+        for arg in expr.args:
+            results += _scan_expr_calls(path, arg, flow, summaries)
+        for kw in expr.keywords:
+            results += _scan_expr_calls(path, kw.value, flow, summaries)
+        if isinstance(expr.func, ast.Attribute):
+            results += _scan_expr_calls(path, expr.func.value, flow, summaries)
         return results
+    for child in ast.iter_child_nodes(expr):
+        results += _scan_expr_calls(path, child, flow, summaries)
     return results
 
 
 # ----------------------------------------------------------------------
-def _check_sink(
-    path: str, call: ast.Call, tainted: set[str], sensitive: set[str]
-) -> list[TaintResult]:
+def _check_sink(path: str, call: ast.Call, flow: _Flow) -> list[TaintResult]:
     name = _call_name(call)
     if not name:
         return []
     results: list[TaintResult] = []
     for kind, target in SINK_RULES:
-        if _matches(name, target):
-            if kind == "sql" and _is_parameterized(call):
+        if not _matches(name, target):
+            continue
+        if kind == "sql":
+            if _is_parameterized(call) and not _sql_text_tainted(call, flow):
                 continue
-            if _args_tainted(call.args, tainted, sensitive):
-                results.append(
-                    TaintResult(
-                        sink_kind=kind,
-                        source=", ".join(sorted(_tainted_names(call.args, tainted, sensitive))),
-                        file_path=path,
-                        line=call.lineno,
-                        chain=f"{name}() receives tainted input",
-                    )
-                )
+            if not _args_tainted(call, flow, sink_kind="sql"):
+                continue
+        elif not _args_tainted(call, flow, sink_kind=kind):
+            continue
+        results.append(_result(path, kind, call, flow, f"{name}() receives tainted input"))
     for kind, names in BARE_SINKS.items():
-        if name in names and _args_tainted(call.args, tainted, sensitive):
-            results.append(
-                TaintResult(
-                    sink_kind=kind,
-                    source=", ".join(sorted(_tainted_names(call.args, tainted, sensitive))),
-                    file_path=path,
-                    line=call.lineno,
-                    chain=f"{name}() receives tainted input",
-                )
-            )
+        if name in names and _args_tainted(call, flow, sink_kind=kind):
+            results.append(_result(path, kind, call, flow, f"{name}() receives tainted input"))
     # sensitive data leaking into logs / exceptions (``logger.info`` etc.)
     if name.split(".")[-1] in {
         "debug", "info", "warning", "error", "exception", "critical", "log",
     }:
-        if _args_tainted(call.args, tainted, sensitive, require_sensitive=True):
+        if _call_has_sensitive_taint(call, flow):
             results.append(
-                TaintResult(
-                    sink_kind="log",
-                    source=", ".join(sorted(_sensitive_names(call.args, sensitive))),
-                    file_path=path,
-                    line=call.lineno,
-                    chain=f"{name}() logs sensitive data",
+                _result(
+                    path,
+                    "log",
+                    call,
+                    flow,
+                    f"{name}() logs sensitive data",
+                    sensitive_only=True,
                 )
             )
     return results
 
 
+def _result(
+    path: str,
+    kind: str,
+    call: ast.Call,
+    flow: _Flow,
+    chain: str,
+    *,
+    sensitive_only: bool = False,
+) -> TaintResult:
+    args = [*call.args, *[kw.value for kw in call.keywords]]
+    if sensitive_only:
+        names = sorted(_sensitive_names(args, flow))
+    else:
+        names = sorted(_tainted_names(args, flow, kind))
+    return TaintResult(
+        sink_kind=kind,
+        source=", ".join(names),
+        file_path=path,
+        line=call.lineno,
+        chain=chain,
+    )
+
+
 # ----------------------------------------------------------------------
-def _expr_tainted(expr: ast.AST | None, tainted: set[str], sensitive: set[str]) -> bool:
+def _expr_tainted(
+    expr: ast.AST | None,
+    flow: _Flow,
+    sink_kind: str | None = None,
+) -> bool:
     if expr is None:
         return False
     if isinstance(expr, ast.Name):
-        return expr.id in tainted
+        if expr.id not in flow.tainted:
+            return False
+        if sink_kind is not None and sink_kind in flow.safe_for.get(expr.id, set()):
+            return False
+        return True
     if isinstance(expr, ast.Attribute):
-        return _expr_tainted(expr.value, tainted, sensitive)
+        dotted = _dotted(expr)
+        if dotted in GLOBAL_SOURCES:
+            return True
+        return _expr_tainted(expr.value, flow, sink_kind)
     if isinstance(expr, ast.Subscript):
-        return _expr_tainted(expr.value, tainted, sensitive) or _expr_tainted(expr.slice, tainted, sensitive)
+        return _expr_tainted(expr.value, flow, sink_kind) or _expr_tainted(
+            expr.slice, flow, sink_kind
+        )
     if isinstance(expr, ast.Call):
         name = _call_name(expr)
-        if name in SANITIZERS:
-            return False  # sanitizer clears the taint on this path
+        if sink_kind is not None and _is_sanitizer(name, sink_kind):
+            return False
         receiver_tainted = (
-            _expr_tainted(expr.func.value, tainted, sensitive)
+            _expr_tainted(expr.func.value, flow, sink_kind)
             if isinstance(expr.func, ast.Attribute)
             else False
         )
-        return receiver_tainted or _args_tainted(expr.args, tainted, sensitive) or any(
-            _expr_tainted(kw.value, tainted, sensitive) for kw in expr.keywords
-        )
-    if isinstance(expr, (ast.BinOp, ast.BoolOp, ast.Compare)):
-        return _any_expr_tainted(ast.iter_child_nodes(expr), tainted, sensitive)
-    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
-        return any(_expr_tainted(e, tainted, sensitive) for e in expr.elts)
-    if isinstance(expr, ast.Dict):
-        return any(
-            _expr_tainted(k, tainted, sensitive) or _expr_tainted(v, tainted, sensitive)
-            for k, v in zip(expr.keys, expr.values, strict=False)
-            if k is not None
-        )
-    if isinstance(expr, ast.JoinedStr):
-        return any(_expr_tainted(v, tainted, sensitive) for v in expr.values)
-    if isinstance(expr, ast.FormattedValue):
-        return _expr_tainted(expr.value, tainted, sensitive)
+        return receiver_tainted or _call_args_tainted(expr, flow, sink_kind)
     if isinstance(expr, ast.Constant):
         return False
+    if isinstance(expr, ast.JoinedStr):
+        return any(_expr_tainted(v, flow, sink_kind) for v in expr.values)
+    if isinstance(expr, ast.FormattedValue):
+        return _expr_tainted(expr.value, flow, sink_kind)
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return any(_expr_tainted(e, flow, sink_kind) for e in expr.elts)
+    if isinstance(expr, ast.Dict):
+        for key, val in zip(expr.keys, expr.values, strict=False):
+            if key is not None and _expr_tainted(key, flow, sink_kind):
+                return True
+            if _expr_tainted(val, flow, sink_kind):
+                return True
+        return False
+    if isinstance(expr, ast.Lambda):
+        # Creating a lambda evaluates only its default expressions, not body.
+        return any(
+            _expr_tainted(default, flow, sink_kind)
+            for default in expr.args.defaults + expr.args.kw_defaults
+            if default is not None
+        )
+    if isinstance(expr, (ast.Yield, ast.YieldFrom)):
+        return _expr_tainted(expr.value, flow, sink_kind)
+    # UnaryOp, BinOp, BoolOp, Compare, IfExp, Await, Starred, NamedExpr,
+    # comprehensions, slices, etc.: taint flows through child expressions.
+    return any(_expr_tainted(child, flow, sink_kind) for child in ast.iter_child_nodes(expr))
+
+
+def _call_args_tainted(
+    call: ast.Call, flow: _Flow, sink_kind: str | None = None
+) -> bool:
+    for arg in call.args:
+        if _expr_tainted(arg, flow, sink_kind):
+            return True
+    for kw in call.keywords:
+        if _expr_tainted(kw.value, flow, sink_kind):
+            return True
     return False
-
-
-def _any_expr_tainted(nodes, tainted: set[str], sensitive: set[str]) -> bool:
-    return any(_expr_tainted(n, tainted, sensitive) for n in nodes)
 
 
 def _args_tainted(
-    args: list[ast.expr],
-    tainted: set[str],
-    sensitive: set[str],
-    require_sensitive: bool = False,
+    call: ast.Call,
+    flow: _Flow,
+    sink_kind: str | None = None,
 ) -> bool:
+    return _call_args_tainted(call, flow, sink_kind)
+
+
+def _call_has_sensitive_taint(call: ast.Call, flow: _Flow) -> bool:
+    args = [*call.args, *[kw.value for kw in call.keywords]]
     for arg in args:
-        if _expr_tainted(arg, tainted, sensitive):
-            if require_sensitive:
-                if _expr_sensitive(arg, sensitive):
-                    return True
-            else:
-                return True
+        if _expr_tainted(arg, flow, sink_kind="log") and _expr_sensitive(arg, flow):
+            return True
     return False
 
 
-def _expr_sensitive(expr: ast.AST | None, sensitive: set[str]) -> bool:
+def _expr_sensitive(expr: ast.AST | None, flow: _Flow) -> bool:
     if expr is None:
         return False
     if isinstance(expr, ast.Name):
-        return expr.id in sensitive
+        return expr.id in flow.sensitive or expr.id.lower() in SENSITIVE_SOURCES
     if isinstance(expr, ast.Attribute):
-        return _expr_sensitive(expr.value, sensitive)
+        return (
+            expr.attr.lower() in SENSITIVE_SOURCES
+            or _expr_sensitive(expr.value, flow)
+        )
     if isinstance(expr, ast.Subscript):
-        return _expr_sensitive(expr.value, sensitive)
-    return False
+        return _expr_sensitive(expr.value, flow)
+    if isinstance(expr, ast.Call):
+        if isinstance(expr.func, ast.Attribute) and _expr_sensitive(expr.func.value, flow):
+            return True
+        return any(_expr_sensitive(a, flow) for a in expr.args) or any(
+            _expr_sensitive(kw.value, flow) for kw in expr.keywords
+        )
+    if isinstance(expr, ast.Constant):
+        return False
+    return any(_expr_sensitive(child, flow) for child in ast.iter_child_nodes(expr))
 
 
-def _tainted_names(args: list[ast.expr], tainted: set[str], sensitive: set[str]) -> list[str]:
+def _tainted_names(args: list[ast.expr], flow: _Flow, sink_kind: str | None = None) -> list[str]:
     names: list[str] = []
     for arg in args:
-        names += _names_in(arg, tainted, sensitive)
+        names += _names_in(arg, flow, sink_kind)
     return names
 
 
-def _sensitive_names(args: list[ast.expr], sensitive: set[str]) -> list[str]:
+def _sensitive_names(args: list[ast.expr], flow: _Flow) -> list[str]:
     names: list[str] = []
     for arg in args:
-        names += _names_in(arg, set(), sensitive, sensitive_only=True)
+        names += _names_in(arg, flow, None, sensitive_only=True)
     return names
 
 
-def _names_in(expr: ast.AST | None, tainted: set[str], sensitive: set[str], sensitive_only: bool = False) -> list[str]:
+def _names_in(
+    expr: ast.AST | None,
+    flow: _Flow,
+    sink_kind: str | None = None,
+    *,
+    sensitive_only: bool = False,
+) -> list[str]:
     if expr is None:
         return []
     out: list[str] = []
     if isinstance(expr, ast.Name):
-        if (sensitive_only and expr.id in sensitive) or (not sensitive_only and expr.id in tainted):
+        if sensitive_only:
+            if expr.id in flow.sensitive or expr.id.lower() in SENSITIVE_SOURCES:
+                out.append(expr.id)
+        elif _expr_tainted(expr, flow, sink_kind):
             out.append(expr.id)
     for child in ast.iter_child_nodes(expr):
-        out += _names_in(child, tainted, sensitive, sensitive_only)
+        out += _names_in(child, flow, sink_kind, sensitive_only=sensitive_only)
     return out
 
 
-def _assign_targets(node: ast.Assign | ast.AnnAssign) -> list[str]:
-    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-    out: list[str] = []
-    for target in targets:
-        if isinstance(target, ast.Name):
-            out.append(target.id)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            for elt in target.elts:
-                if isinstance(elt, ast.Name):
-                    out.append(elt.id)
-    return out
+def _assign_target_names(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        out: list[str] = []
+        for elt in target.elts:
+            out += _assign_target_names(elt)
+        return out
+    if isinstance(target, ast.Starred):
+        return _assign_target_names(target.value)
+    if isinstance(target, ast.Attribute):
+        dotted = _dotted(target)
+        return [dotted] if dotted else []
+    if isinstance(target, ast.Subscript):
+        base = _dotted(target.value)
+        return [base] if base else []
+    return []
+
+
+def _dotted(node: ast.AST | None) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _dotted(node.value)
+        return f"{base}.{node.attr}" if base else node.attr
+    return ""
 
 
 def _call_name(call: ast.Call) -> str:
@@ -456,6 +776,23 @@ def _call_name(call: ast.Call) -> str:
     return ""
 
 
+def _is_sanitizer(name: str, sink_kind: str) -> bool:
+    if not name:
+        return False
+    for sanitizer, kinds in SANITIZERS.items():
+        if sink_kind not in kinds:
+            continue
+        if "." in sanitizer:
+            # Dotted sanitizers are matched by full name (or as a suffix, so
+            # ``import html as h; h.escape(x)``-style aliases still resolve to
+            # their known last two components).
+            if name == sanitizer or name.endswith("." + sanitizer):
+                return True
+        elif name == sanitizer:
+            return True
+    return False
+
+
 def _matches(name: str, target: tuple[str, ...]) -> bool:
     parts = name.split(".")
     # target like ("os","system") matches "os.system"; bare ("urlopen",) matches "urlopen"
@@ -466,9 +803,27 @@ def _matches(name: str, target: tuple[str, ...]) -> bool:
     return len(parts) >= 3 and parts[-3:] == list(target)
 
 
+def _sql_text_tainted(call: ast.Call, flow: _Flow) -> bool:
+    """Whether the SQL query text itself (not just bound params) is tainted."""
+    if call.args:
+        return _expr_tainted(call.args[0], flow, sink_kind="sql")
+    for kw in call.keywords:
+        if kw.arg in ("params", "parameters", "args"):
+            continue
+        if _expr_tainted(kw.value, flow, sink_kind="sql"):
+            return True
+    return False
+
+
 def _is_parameterized(call: ast.Call) -> bool:
-    """execute(sql, params) with params passed separately -> mitigated."""
-    return len(call.args) >= 2 or any(kw.arg in ("params", "parameters", "args") for kw in call.keywords)
+    """execute(sql, params) with params passed separately.
+
+    Only mitigates when the SQL text itself is static; callers must additionally
+    verify the query text is not tainted (see ``_sql_text_tainted``).
+    """
+    if any(kw.arg in ("params", "parameters", "args") for kw in call.keywords):
+        return True
+    return len(call.args) >= 2
 
 
 def _is_route_handler(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -486,6 +841,20 @@ def _is_route_handler(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     return False
 
 
+def _positional_params(func: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
+    return [a.arg for a in func.args.posonlyargs + func.args.args]
+
+
+def _all_params(func: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
+    args = func.args
+    names = [a.arg for a in args.posonlyargs + args.args + args.kwonlyargs]
+    if args.vararg:
+        names.append(args.vararg.arg)
+    if args.kwarg:
+        names.append(args.kwarg.arg)
+    return names
+
+
 # ----------------------------------------------------------------------
 # same-file function summaries (cycle-safe)
 # ----------------------------------------------------------------------
@@ -495,35 +864,36 @@ def _build_summaries(
     """For each function: which params reach a sink / flow out through return."""
     summaries: dict[str, _Summary] = {}
     for name, func in funcs.items():
-        params = [a.arg for a in func.args.args]
-        summaries[name] = _Summary(returns_param=[False] * len(params))
+        params = _positional_params(func)
+        summaries[name] = _Summary(
+            returns_param=[False] * len(params), param_names=list(params)
+        )
     # Build callee-first (reverse definition order) so a caller's summary sees
     # the complete summaries of every function it calls.
     for name, func in reversed(list(funcs.items())):
         summary = summaries[name]
-        params = [a.arg for a in func.args.args]
+        params = _positional_params(func)
         for idx, p in enumerate(params):
-            tainted = {p}
-            results = _scan_body(name, [], func.body, funcs, summaries, set(tainted), set(), func)
+            flow = _Flow(tainted={p})
+            return_exprs: list[ast.expr] = []
+            results = _scan_body(
+                name, [], func.body, funcs, summaries, flow, func, return_exprs
+            )
             kinds = {r.sink_kind for r in results if r.sink_kind != "flow"}
             if kinds:
                 summary.sink_kinds[idx] = kinds
-            for node in ast.walk(func):
-                if isinstance(node, ast.Return) and node.value is not None:
-                    names = {n.id for n in ast.walk(node.value) if isinstance(n, ast.Name)}
-                    if p in names:
-                        summary.returns_param[idx] = True
+            if any(_expr_tainted(expr, flow) for expr in return_exprs):
+                summary.returns_param[idx] = True
     return summaries
 
 
 def _summary_sink_hits(
     path: str,
     call: ast.Call,
-    tainted: set[str],
-    sensitive: set[str],
+    flow: _Flow,
     summaries: dict[str, _Summary],
 ) -> list[TaintResult]:
-    """Sink hits that flow through a same-file function call.
+    """Sink hits that flow through a same-file/cross-file function call.
 
     ``run_query(user_input)`` where ``run_query`` routes its first parameter
     into ``db.execute`` reports a real ``sql`` sink at the call site.
@@ -531,16 +901,27 @@ def _summary_sink_hits(
     summary = summaries.get(_call_name(call))
     if summary is None:
         return []
-    out: list[TaintResult] = []
+    bound: list[tuple[int, ast.expr]] = []
     for idx, arg in enumerate(call.args):
-        kinds = summary.sink_kinds.get(idx)
-        if not kinds or not _expr_tainted(arg, tainted, sensitive):
+        bound.append((idx, arg))
+    for kw in call.keywords:
+        if kw.arg is None:
             continue
-        for kind in kinds:
+        if kw.arg in summary.param_names:
+            bound.append((summary.param_names.index(kw.arg), kw.value))
+    out: list[TaintResult] = []
+    for idx, arg in bound:
+        kinds = summary.sink_kinds.get(idx)
+        if not kinds:
+            continue
+        for kind in sorted(kinds):
+            if not _expr_tainted(arg, flow, sink_kind=kind):
+                continue
+            src = ", ".join(sorted(_tainted_names([arg], flow, kind)))
             out.append(
                 TaintResult(
                     sink_kind=kind,
-                    source=", ".join(sorted(_tainted_names([arg], tainted, sensitive))),
+                    source=src,
                     file_path=path,
                     line=call.lineno,
                     chain=f"{_call_name(call)}() routes tainted input to a sink",

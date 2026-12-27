@@ -112,10 +112,15 @@ class DeadCodeChecker(BaseAgent):
         if module is None:
             return []
         out: list[ReviewFinding] = []
+        reported: set[tuple[str, int]] = set()
 
-        def consider(name: str, line: int) -> None:
+        def consider(name: str, line: int, loaded: set[str]) -> None:
             if name in loaded or name.startswith("_"):
                 return
+            key = (name, line)
+            if key in reported:
+                return
+            reported.add(key)
             out.append(
                 ReviewFinding(
                     category="dead_code",
@@ -146,18 +151,30 @@ class DeadCodeChecker(BaseAgent):
                 for n in ast.walk(node)
                 if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
             }
+            # Augmented assignment reads its target, so the name is used
+            # (``total = 0; total += 1`` must not be flagged as dead).
             for sub in ast.walk(node):
-                if sub is node:
-                    continue  # never flag the function we are scanning
-                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    consider(sub.name, sub.lineno)
-                elif isinstance(sub, ast.Assign):
+                if isinstance(sub, ast.AugAssign):
+                    loaded.update(_target_names(sub.target))
+            # Only inspect assignments in this function's own scope; nested
+            # function/class bodies are visited independently (and must not
+            # make an outer unused name look used or be reported twice).
+            for sub in _own_scope_nodes(node):
+                if isinstance(sub, ast.Assign):
                     for target in sub.targets:
-                        if isinstance(target, ast.Name):
-                            consider(target.id, sub.lineno)
+                        for name in _target_names(target):
+                            consider(name, sub.lineno, loaded)
+                elif isinstance(sub, ast.AnnAssign) and sub.value is not None:
+                    for name in _target_names(sub.target):
+                        consider(name, sub.lineno, loaded)
+                elif isinstance(sub, ast.ImportFrom):
+                    if sub.module == "__future__":
+                        continue
+                    for alias in sub.names:
+                        consider(alias.asname or alias.name.split(".")[0], sub.lineno, loaded)
                 elif isinstance(sub, ast.Import):
                     for alias in sub.names:
-                        consider(alias.asname or alias.name.split(".")[0], sub.lineno)
+                        consider(alias.asname or alias.name.split(".")[0], sub.lineno, loaded)
         return out
 
     @staticmethod
@@ -222,6 +239,10 @@ class DeadCodeChecker(BaseAgent):
         for diff_line in diff_file.added_lines:
             if not diff_line.new_line:
                 continue
+            if diff_file.language == "python" and diff_line.text.strip().startswith(
+                "from __future__ import"
+            ):
+                continue  # compiler directive, not a removable import
             for rule in rules:
                 m = rule.search(diff_line.text)
                 if not m:
@@ -247,6 +268,9 @@ class DeadCodeChecker(BaseAgent):
         # top-level name(s); dotted names bind their first segment. A clause like
         # `a` from `from x import a` also lands here (no " as ") and correctly
         # resolves to itself.
+        if language == "python":
+            if clause.startswith("(") and clause.endswith(")"):
+                clause = clause[1:-1].strip()
         if language == "python" and " as " not in clause and "from " not in clause:
             names = [p.strip().split(".")[0] for p in clause.split(",") if p.strip()]
             return [n for n in names if _IDENT.fullmatch(n)]
@@ -274,3 +298,31 @@ class DeadCodeChecker(BaseAgent):
             if pattern.search(content):
                 return True
         return False
+
+
+def _target_names(target: ast.AST) -> list[str]:
+    """Names bound by an assignment/loop target (recursing into unpacking)."""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        out: list[str] = []
+        for elt in target.elts:
+            out.extend(_target_names(elt))
+        return out
+    if isinstance(target, ast.Starred):
+        return _target_names(target.value)
+    return []
+
+
+def _own_scope_nodes(func: ast.FunctionDef | ast.AsyncFunctionDef):
+    """Yield nodes in ``func``'s own lexical scope, stopping at nested scopes."""
+    stack = list(reversed(list(ast.iter_child_nodes(func))))
+    while stack:
+        node = stack.pop()
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+        ):
+            continue
+        yield node
+        children = list(ast.iter_child_nodes(node))
+        stack.extend(reversed(children))

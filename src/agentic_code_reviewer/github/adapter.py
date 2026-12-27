@@ -8,6 +8,7 @@ keep PR-mode cheap.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from agentic_code_reviewer.config.settings import Settings
@@ -15,12 +16,30 @@ from agentic_code_reviewer.errors import GitHubError, ReviewerError
 from agentic_code_reviewer.github.client import GitHubClient
 from agentic_code_reviewer.orchestration.state import ReviewRequest
 
+log = logging.getLogger(__name__)
+
+# ``.env`` is deliberately excluded: it commonly holds secrets and snapshot
+# contents are sent to the LLM provider as context.
 _TEXT_EXTENSIONS = {
     ".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".c", ".h",
     ".cpp", ".hpp", ".cs", ".rb", ".php", ".kt", ".swift", ".sh", ".yaml",
     ".yml", ".json", ".toml", ".md", ".sql", ".html", ".css", ".xml", ".ini",
-    ".cfg", ".txt", ".env", ".lock", ".gradle", ".tf", ".dockerfile",
+    ".cfg", ".txt", ".lock", ".gradle", ".tf", ".dockerfile",
 }
+
+_CODE_EXTENSIONS = {
+    ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java",
+    ".c", ".h", ".cpp", ".hpp", ".cs", ".rb", ".php", ".kt", ".swift",
+    ".sh", ".yaml", ".yml", ".sql", ".tf",
+}
+
+_SKIP_DIRS = {".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache", "dist", "build"}
+_MAX_LOCAL_ENTRIES = 20_000
+
+
+def _is_hidden_path(path: str) -> bool:
+    """True when any path component is hidden (dot-file/dot-directory)."""
+    return any(part.startswith(".") for part in path.split("/") if part)
 
 
 def request_from_pull_request(
@@ -76,24 +95,40 @@ def _fetch_snapshot(
     files: dict[str, str] = {}
     budget_bytes = settings.github_max_context_bytes
     used = 0
-    candidates = list(dict.fromkeys(changed))  # dedupe, keep order
+    # Never fetch hidden paths (.env, .ssh, .git, ...): their contents are
+    # shipped to the LLM provider and may contain credentials.
+    candidates = [p for p in dict.fromkeys(changed) if p and not _is_hidden_path(p)]
     try:
         tree = client.get_tree_paths(repo, ref)
         # Prioritise source-like files, then fill remaining budget from the tree.
-        sources = [p for p in tree if p.rsplit(".", 1)[-1].lower() in {e.lstrip(".") for e in _TEXT_EXTENSIONS}]
+        code_exts = {e.lstrip(".") for e in _CODE_EXTENSIONS}
+        sources = [
+            p
+            for p in tree
+            if not _is_hidden_path(p)
+            and p.rsplit(".", 1)[-1].lower() in code_exts
+        ]
         candidates.extend(s for s in sources if s not in candidates)
         candidates = candidates[: settings.github_max_context_files]
-    except GitHubError:
-        pass  # tree unavailable (e.g. anonymous on huge repos)  -  changed files only
+    except GitHubError as exc:
+        # Tree unavailable (e.g. anonymous on huge repos, truncated tree):
+        # degrade to the changed files only, but record why.
+        log.warning("github.tree_unavailable: %s", exc)
 
     for path in candidates:
         if used >= budget_bytes:
             break
         try:
             content = client.get_file_content(repo, path, ref)
-        except GitHubError:
+        except GitHubError as exc:
+            log.debug("github.file_skipped path=%s: %s", path, exc)
             continue
         if not content.strip():
+            continue
+        # Enforce the budget per file as well: a single huge file must not
+        # blow past the context cap (it would dominate prompt cost).
+        if used + len(content) > budget_bytes:
+            log.debug("github.file_over_budget path=%s size=%d", path, len(content))
             continue
         used += len(content)
         files[path] = content
@@ -107,14 +142,30 @@ def read_local_repository(path: str, *, max_bytes: int = 2_000_000) -> dict[str,
         raise ReviewerError(f"Local path does not exist: {path}")
     files: dict[str, str] = {}
     used = 0
+    seen = 0
+    resolved_root = root.resolve()
     for p in sorted(root.rglob("*")):
-        if not p.is_file():
+        seen += 1
+        if seen > _MAX_LOCAL_ENTRIES:
+            log.warning("local_repository.scan_limit_reached path=%s", path)
+            break
+        # Never follow symlinks out of the repository (could read /etc/passwd
+        # or similar via a committed symlink).
+        if p.is_symlink() or not p.is_file():
             continue
         rel = p.relative_to(root).as_posix()
-        if "/." in f"/{rel}" or rel.startswith(".git/") or rel.startswith(".venv/"):
+        parts = rel.split("/")
+        if any(part in _SKIP_DIRS for part in parts) or _is_hidden_path(rel):
+            continue
+        try:
+            if not p.resolve().is_relative_to(resolved_root):
+                continue
+        except OSError:
             continue
         suffix = p.suffix.lower()
         if suffix and suffix not in _TEXT_EXTENSIONS:
+            continue
+        if suffix == "" and p.stat().st_size > 200_000:
             continue
         try:
             if p.stat().st_size > 1_000_000:

@@ -174,6 +174,27 @@ def parse_diff(diff_text: str) -> list[DiffFile]:
             elif current is not None and line.startswith("+++ /dev/null"):
                 current.is_deleted = True
                 current.status = "deleted"
+            elif line.startswith(("--- ", "+++ ")) and (
+                current is None or (not current.path and not current.hunks)
+            ):
+                # Plain unified diff (no ``diff --git`` header): derive the
+                # file path from the --- / +++ headers.
+                is_new_header = line.startswith("+++ ")
+                raw_path = line[4:].split("\t", 1)[0].strip()
+                if raw_path and raw_path != "/dev/null":
+                    path = (
+                        raw_path[2:]
+                        if raw_path.startswith(("a/", "b/"))
+                        else raw_path
+                    )
+                    if current is None:
+                        current = DiffFile(path="", old_path="", status="modified")
+                        files.append(current)
+                    if is_new_header:
+                        current.path = path
+                    else:
+                        current.old_path = path
+                        current.path = current.path or path
             continue
         if line.startswith("@@ "):
             m = _HUNK_HEADER.match(line)
@@ -208,9 +229,11 @@ def parse_diff(diff_text: str) -> list[DiffFile]:
             current_hunk = hunk
 
         content = line[1:] if line[:1] in ("+", "-", " ") else line
-        if line.startswith("+") and not line.startswith("+++"):
+        if line.startswith("+") and not line.startswith("+++ "):
+            # Inside a hunk a content line may legitimately start with "++"
+            # (e.g. "+++counter"); only "+++ " (with space) is a file header.
             hunk.lines.append(DiffLine(LineKind.ADDED, content))
-        elif line.startswith("-") and not line.startswith("---"):
+        elif line.startswith("-") and not line.startswith("--- "):
             hunk.lines.append(DiffLine(LineKind.REMOVED, content))
         elif line.startswith(" "):
             hunk.lines.append(DiffLine(LineKind.CONTEXT, content))
@@ -228,8 +251,6 @@ def parse_diff(diff_text: str) -> list[DiffFile]:
         raise DiffParseError("No diff hunks could be parsed from the input.")
 
     for f in files:
-        if f.status == "deleted":
-            continue
         _assign_line_numbers(f)
     return files
 

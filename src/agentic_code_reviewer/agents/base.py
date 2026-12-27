@@ -74,7 +74,8 @@ class BaseAgent(ABC):
                 temperature=temperature if temperature is not None else self.settings.temperature,
                 max_tokens=max_tokens or self.settings.max_tokens,
                 timeout=self.settings.llm_timeout_seconds,
-                max_retries=1,
+                max_retries=self.settings.llm_max_retries,
+                backoff=self.settings.llm_retry_backoff_seconds,
             )
         finally:
             current_stage.reset(token)

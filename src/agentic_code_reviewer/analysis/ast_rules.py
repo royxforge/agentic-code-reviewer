@@ -23,6 +23,7 @@ verifier stays honest about its evidence layers.
 from __future__ import annotations
 
 import ast
+import textwrap
 
 from agentic_code_reviewer.analysis.snapshot import RepositorySnapshot
 
@@ -129,7 +130,9 @@ def _check_dangerous_calls(
         return []
     hits: list[tuple[str, str]] = []
     try:
-        tree = ast.parse(text)
+        # Indented lines (inside functions/classes) are valid Python snippets
+        # only after dedenting: ast.parse("    eval(x)") raises IndentationError.
+        tree = ast.parse(textwrap.dedent(text))
     except SyntaxError:
         return []
     for node in ast.walk(tree):
@@ -353,10 +356,13 @@ def _check_added_import(
 ) -> list[tuple[str, str]]:
     """Newly added import on this line whose symbol is referenced nowhere."""
     text = _line_has(module, line, path, source_lines)
-    if not text.strip().startswith(("import ", "from ")):
+    stripped = text.strip()
+    if not stripped.startswith(("import ", "from ")):
         return []
+    if stripped.startswith("from __future__ import"):
+        return []  # future imports affect parsing and are never "unused"
     try:
-        tree = ast.parse(text)
+        tree = ast.parse(textwrap.dedent(text))
     except SyntaxError:
         return []
     hits: list[tuple[str, str]] = []

@@ -26,6 +26,10 @@ You can expect an acknowledgement within 5 business days and a detailed
 response (including next steps or a fix timeline) shortly after. We ask that
 you keep the issue confidential until a fix is released.
 
+## Implementation security notes
+
+- Verification outcomes may be `lenient` when a verifier fails or is skipped. Treat this as unverified evidence, not proof that a finding is safe or that the repository is vulnerability-free.
+
 ## Security design
 
 - **No runtime execution**: the reviewer never imports, executes, or runs

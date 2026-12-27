@@ -37,11 +37,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-openai = ["openai>=1.60"]
+openai = ["openai>=1.60,<4"]
 anthropic = ["anthropic>=0.40"]
 ollama = []  # Ollama is accessed over plain HTTP; no SDK required
 all = [
-    "openai>=1.60",
+    "openai>=1.60,<4",
     "anthropic>=0.40",
     "pytest>=8.3",
     "pytest-cov>=6.0",
@@ -57,7 +57,7 @@ dev = [
     "types-PyYAML>=6.0.12",
     # The OpenAI client tests construct the real SDK-backed client, so the
     # SDK must be present wherever tests run (CI installs ".[dev]").
-    "openai>=1.60",
+    "openai>=1.60,<4",
 ]
 
 [project.scripts]

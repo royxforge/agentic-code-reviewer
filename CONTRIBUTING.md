@@ -29,7 +29,7 @@ The `acr` command is then available from the virtual environment.
 Use the same gates the CI uses:
 
 ```bash
-# Full test suite (376+ tests)
+# Full test suite
 python -m pytest tests/ -p no:cacheprovider
 
 # Lint
@@ -43,6 +43,11 @@ acr review-local . --provider mock
 ```
 
 Keep all three gates green before opening a pull request.
+
+### Regression coverage
+
+The audit regressions live in `tests/unit/test_audit_regressions.py`; run them with `python -m pytest tests/unit/test_audit_regressions.py -q` in addition to the full suite.
+
 
 ## Project layout
 

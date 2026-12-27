@@ -97,51 +97,96 @@ def cross_check_llm_selection(
     using the LLM's severity where provided. Findings invented by the LLM are
     dropped  -  the aggregator can only down-select, never invent.
     """
+    from agentic_code_reviewer.models.findings import Severity
+
     accepted: list[ReviewFinding] = []
+    accepted_ids: set[int] = set()
     for llm_finding in llm_findings:
         match = _closest_candidate(llm_finding, candidates)
         if match is None:
             continue
         # Preserve evidence from the candidate; adopt LLM severity as advisory.
-        from agentic_code_reviewer.models.findings import Severity
-
-        raw = llm_finding.severity.value if hasattr(llm_finding.severity, "value") else llm_finding.severity
-        severity = Severity(raw)
+        # Invalid/missing severity never crashes aggregation - keep candidate's.
+        severity = match.severity
+        raw = getattr(llm_finding.severity, "value", llm_finding.severity)
+        try:
+            severity = Severity(raw)
+        except (TypeError, ValueError):
+            pass
+        # An LLM may mention the same candidate more than once; keep one copy
+        # (preferring the highest severity it assigned).
+        if id(match) in accepted_ids:
+            for index, existing in enumerate(accepted):
+                if existing is match or existing.dedupe_key() == match.dedupe_key():
+                    if severity.rank > existing.severity.rank:
+                        accepted[index] = match.model_copy(update={"severity": severity})
+                    break
+            continue
+        accepted_ids.add(id(match))
         accepted.append(match.model_copy(update={"severity": severity}))
-    # Any candidate not mentioned by the LLM is kept only if strongly supported.
-    mentioned = {f.dedupe_key() for f in accepted}
-    for candidate in candidates:
-        if candidate.dedupe_key() not in mentioned:
-            if candidate.verification_status.rank >= VerificationStatus.STRONGLY_INFERRED.rank:
-                accepted.append(candidate)
+
+    # If the LLM returned no usable selection at all (empty response or only
+    # invented findings), treat it as "did not down-select" and keep the
+    # deterministic candidate set. A non-empty valid selection is respected:
+    # unmentioned candidates were deliberately dropped by the LLM.
+    if not accepted:
+        accepted = list(candidates)
     return rank_findings(dedupe_findings(accepted))
 
 
 def _closest_candidate(
     llm_finding: ReviewFinding, candidates: list[ReviewFinding]
 ) -> ReviewFinding | None:
-    """Find the candidate the LLM is referring to (file+line, then title text)."""
-    for candidate in candidates:
+    """Find the candidate the LLM is referring to.
+
+    Exact file+line matches win; otherwise score same-file candidates by
+    line proximity, category and title similarity so a finding is never mapped
+    to an unrelated candidate merely because it shares a file.
+    """
+    if not llm_finding.file_path:
+        return None
+    same_file = [c for c in candidates if c.file_path == llm_finding.file_path]
+    if not same_file:
+        return None
+    # 1. Exact file + line match (strongest signal), tie-broken by category/title.
+    if llm_finding.start_line is not None:
+        exact = [c for c in same_file if c.start_line == llm_finding.start_line]
+        if len(exact) == 1:
+            return exact[0]
+        if exact:
+            return max(
+                exact,
+                key=lambda c: (
+                    c.category == llm_finding.category,
+                    _title_similar(llm_finding.title, c.title),
+                    c.confidence,
+                ),
+            )
+    # 2. Score the remaining dimensions; require positive evidence.
+    best: ReviewFinding | None = None
+    best_score = 0.0
+    for candidate in same_file:
+        score = 0.0
+        if candidate.category == llm_finding.category:
+            score += 1.0
+        if _title_similar(llm_finding.title, candidate.title):
+            score += 2.0
         if (
-            llm_finding.file_path
-            and candidate.file_path == llm_finding.file_path
-            and llm_finding.start_line is not None
-            and candidate.start_line == llm_finding.start_line
+            llm_finding.start_line is not None
+            and candidate.start_line is not None
+            and abs(candidate.start_line - llm_finding.start_line) <= 3
         ):
-            return candidate
-        if (
-            llm_finding.file_path
-            and candidate.file_path == llm_finding.file_path
-            and llm_finding.category == candidate.category
-        ):
-            return candidate
-    # Fall back to title similarity on the same file.
-    for candidate in candidates:
-        if candidate.file_path == llm_finding.file_path and _title_similar(
-            llm_finding.title, candidate.title
-        ):
-            return candidate
-    return None
+            score += 1.5
+        if score > best_score:
+            best = candidate
+            best_score = score
+    # A bare category match on a file with several candidates of that category
+    # is ambiguous; require a title/line corroboration unless it is unique.
+    if best is not None and best_score < 2.0:
+        same_category = [c for c in same_file if c.category == llm_finding.category]
+        if len(same_category) != 1:
+            return None
+    return best
 
 
 def _title_similar(a: str, b: str) -> bool:

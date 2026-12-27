@@ -616,6 +616,18 @@ class Workflow:
                     ),
                 )
             )
+            return
+        # Verification failed/timed out: leave findings in their neutral state
+        # and let the aggregator degrade to lenient filtering (stage_status
+        # records the failure, so they are not silently dropped).
+        state.verification_results = []
+        self._emit(
+            WorkflowEvent(
+                kind="log",
+                stage="verifier",
+                message="verification unavailable; findings kept unverified",
+            )
+        )
 
     def _run_correlation(self, state: ReviewState) -> None:
         """Cluster overlapping cross-category findings and detect interactions."""
@@ -651,10 +663,14 @@ class Workflow:
         )
 
         clustered = cluster_findings(dedupe_findings(state.findings))
+        strictness = self.settings.verification_strictness
+        verifier_status = state.stage_status.get("verifier", "")
+        if verifier_status == "skipped" or verifier_status.startswith("failed"):
+            strictness = "lenient"
         filtered = filter_findings(
             clustered,
             self.settings.min_finding_confidence,
-            strictness=self.settings.verification_strictness,
+            strictness=strictness,
         )
         filtered = rank_findings(stabilize_severities(filtered))
         return Review(

@@ -54,7 +54,8 @@ def call_structured(
     temperature: float = 0.2,
     max_tokens: int = 4096,
     timeout: float = 120.0,
-    max_retries: int = 1,
+    max_retries: int = 3,
+    backoff: float = 2.0,
 ) -> tuple[T, LLMUsage, int]:
     """Call the LLM and return a validated ``model`` instance.
 
@@ -94,6 +95,8 @@ def call_structured(
             temperature=temperature,
             max_tokens=max_tokens,
             timeout=timeout,
+            max_retries=max_retries,
+            backoff=backoff,
         )
         raw_output = resp.content
         usage_total.input_tokens += resp.usage.input_tokens

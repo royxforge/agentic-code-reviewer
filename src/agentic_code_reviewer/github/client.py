@@ -102,7 +102,14 @@ class GitHubClient:
 
     def get_file_content(self, repo: str, path: str, ref: str) -> str:
         """Fetch a file's text content at ``ref`` (contents API, base64)."""
-        data = self._request_json(f"/repos/{repo}/contents/{path}?ref={ref}")
+        # Encode the path (spaces, '#', '?' etc. are legal in file names) and
+        # pass the ref as a real query parameter rather than string-building it.
+        from urllib.parse import quote
+
+        encoded_path = quote(path, safe="/")
+        data = self._request_json(
+            f"/repos/{repo}/contents/{encoded_path}", params={"ref": ref}
+        )
         import base64
 
         content = data.get("content", "")
@@ -157,8 +164,25 @@ class GitHubClient:
         return self._request_json(f"/repos/{repo}/pulls/{number}/reviews", method="POST", json=payload)
 
     # ------------------------------------------------------------------
-    def _request_json(self, url: str, **params: Any) -> Any:
-        resp = self._client.get(url, params=cast(Any, params) if params else None)
+    def _request_json(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        json: Any | None = None,
+        params: dict[str, Any] | None = None,
+        **query: Any,
+    ) -> Any:
+        """Send a JSON request. Non-GET calls send ``json`` as the body (not as
+        query parameters)."""
+        merged: dict[str, Any] = dict(params or {})
+        merged.update(query)
+        request_params = cast(Any, merged) if merged else None
+        verb = method.upper()
+        if verb == "GET":
+            resp = self._client.get(url, params=request_params)
+        else:
+            resp = self._client.request(verb, url, params=request_params, json=json)
         self._raise_for_status(resp, url)
         try:
             return resp.json()
